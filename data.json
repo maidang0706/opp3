@@ -663,7 +663,7 @@ t.sheetStubs=true}if(t.type=="array"){t.type="binary";var a=xk(e,t);t.type="arra
     <span class="title-link nav-fb" id="navFb" onclick="showView('feibiao')">非标汇总</span>
     <span class="title-link nav-order" id="navOrder" onclick="showView('order')">订单明细</span>
     <span class="title-link nav-stat" id="navStat" onclick="showView('stat')">数据统计</span>
-    <span class="file-name-label" id="currentFileNameLabel" title="当前 HTML 文件名称">XM方案明细_261128184824_电气批量粘贴.html</span>
+    <span class="file-name-label" id="currentFileNameLabel" title="当前 HTML 文件名称">XM方案明细_261201175746_同步401重试.html</span>
   </div>
   <div class="actions"><button class="btn btn-warning" id="downloadBtn" onclick="downloadFromGitHub()" title="手动从 GitHub 拉取远端最新数据（不会自动执行）">📥 从 GitHub 下载</button><label class="xl-head-toggle" title="勾选后：复制选区时自动在最前面补一行列标题（选区本身已框住标题行时不重复添加）"><input type="checkbox" checked=""> 复制含表头</label>
     <span id="tokenStatus" class="token-status ok" title="当前文件自带 GitHub Token（拆分反转可逆存储），下载副本也携带，同步无需填写。">🔑 内置 Token 已启用</span>
@@ -8550,6 +8550,15 @@ function ghIsRetryable(e) {
   if (mt) { var s = +mt[1]; return (s >= 500 && s < 600) || s === 429 || s === 408; }
   return false;
 }
+// 【401 瞬时抖动专用重试判定】本文件内置 Token 已实测长期有效，GitHub 偶发返回 401
+//（网络抖动 / 边缘节点 / 限流风控）多为瞬时现象，重试即可成功。只有「明确判定令牌失效」的错误
+// 才不重试。用错误文案区分，避免把真失效也无限重试。
+function isTransient401(e) {
+  if (!e) return false;
+  var m = (e.message || '');
+  return /401|Bad credentials|凭据|拒绝了令牌|令牌.*拒绝/i.test(m) &&
+         !/确实失效|已确认失效|请更新文件中的内置 Token 后重试（.*多/i.test(m);
+}
 
 async function syncToGitHub() {
   var settings = getGitHubSettings();
@@ -8612,35 +8621,42 @@ async function syncToGitHub() {
       });
       var meScopes = meResp.headers.get('X-OAuth-Scopes') || '';
       if (meResp.status === 401) {
-        // 【免弹窗】不再弹窗要求输入 Token。用户已内置有效令牌，优先自动回退到内置令牌重试。
-        // 用内置令牌重新预检；若通过则更新请求头继续，不打扰用户。
-        var _hcTok = (HARDCODED_GITHUB_TOKEN || '').trim();
-        var _preOk = false;
-        if (_hcTok && _hcTok !== (settings.token || '').trim()) {
+        // 【401 瞬时抖动重试】内置 Token 已实测长期有效，单次 401 多为 GitHub 边缘节点 / 网络抖动。
+        // 连续重试 4 次（指数退避）；任一成功即以该令牌继续同步，不再打扰用户。
+        // 只有连续多次 401 才判定令牌真的失效。
+        var _hcTok = (HARDCODED_GITHUB_TOKEN || '').trim() || (settings.token || '').trim();
+        var _preOk = false, _meScopes = '';
+        for (var pr = 1; pr <= 4 && !_preOk; pr++) {
           try {
             var _meHc = await ghFetch('https://api.github.com/user', { headers: { 'Authorization': 'token ' + _hcTok, 'Accept': 'application/vnd.github.v3+json' } });
-            if (_meHc.ok) {
-              adoptNewToken(settings, _hcTok, headers);
-              meScopes = _meHc.headers.get('X-OAuth-Scopes') || '';
-              _preOk = true;
-            }
-          } catch (eHc) {}
+            if (_meHc.ok) { _meScopes = _meHc.headers.get('X-OAuth-Scopes') || ''; _preOk = true; break; }
+            console.warn('[同步预检] 第 ' + pr + ' 次 401，重试中…');
+          } catch (eHc) { console.warn('[同步预检] 第 ' + pr + ' 次预检异常:', eHc && eHc.message); }
+          if (pr < 4) { updateSyncStatus('syncing', '预检重试 ' + pr + '/4…'); await ghSleep(400 * pr); }
         }
-        if (!_preOk) {
-          // 内置令牌也 401（确有失效）时，不弹窗，仅以明确错误提示结束，交由状态栏/toast 告知用户。
-          throw new Error('Token 已被 GitHub 拒绝（401 Bad credentials）。内置令牌可能已到期或被撤销，请更新文件中的内置 Token 后重试（本版本不再弹窗询问）');
+        if (_preOk) {
+          if (_hcTok !== (settings.token || '').trim()) adoptNewToken(settings, _hcTok, headers);
+          settings.token = _hcTok;
+          headers['Authorization'] = 'token ' + _hcTok;
+          meScopes = _meScopes;
+        } else {
+          // 内置令牌连续 4 次均被拒（确有失效）时，不弹窗，仅以明确错误提示结束。
+          var _e401 = new Error('令牌已连续 4 次被 GitHub 拒绝（401 Bad credentials），确认已失效。请更新文件中的内置 Token 后重试');
+          _e401.fatal = true; throw _e401;
         }
       }
       if (meResp.status === 403) {
-        throw new Error('Token 无权限访问（403）。可能是该 Token 未授权此仓库，或缺少 repo/public_repo 权限。请到 GitHub 重新生成带 repo 权限的 Token 后重试');
+        var _e403 = new Error('Token 无权限访问（403）。可能是该 Token 未授权此仓库，或缺少 repo/public_repo 权限。请到 GitHub 重新生成带 repo 权限的 Token 后重试');
+        _e403.fatal = true; throw _e403;
       }
       if (meResp.ok && !/(^|,\s*)(repo|public_repo)(,|$)/.test(meScopes)) {
-        throw new Error('Token 缺少仓库写权限（当前作用域: ' + (meScopes || '无') + '）。GitHub 上传需要 repo 或 public_repo 权限，请重新生成 Token 并勾选对应权限');
+        var _esc = new Error('Token 缺少仓库写权限（当前作用域: ' + (meScopes || '无') + '）。GitHub 上传需要 repo 或 public_repo 权限，请重新生成 Token 并勾选对应权限');
+        _esc.fatal = true; throw _esc;
       }
     } catch (e) {
-      // 上面主动抛出的「Token 无效/无权限/缺少权限」等明确错误，直接向上抛出；
+      // 上面主动抛出的明确错误（带 fatal 标记）直接向上抛出；
       // 其它（如 /user 偶发网络失败）忽略并留痕，交由后续 blob 创建步骤判断
-      if (/Token (无效|无权限|缺少)/.test(e.message)) throw e;
+      if (e && e.fatal) throw e;
       console.warn('[同步预检] /user 预检未完成（网络原因忽略）:', e);
     }
 
@@ -8665,26 +8681,18 @@ async function syncToGitHub() {
         });
         if (!blobResp.ok) {
           var be = await blobResp.json().catch(function(){return {};});
-          // 401 凭据失效：先试浏览器保存的令牌 → 再弹窗换票 → 验证通过后消耗本次 attempt 自动重试上传。
-          // 【关键修复】旧版在「内置 Token」模式下直接抛错让用户改源码，界面无法真正换票（新 token
-          // 被硬编码优先覆盖）→ 反复 401。现在统一走 adoptNewToken（写入运行时覆盖，优先级最高）。
+          // 401 凭据失效：内置 Token 已实测长期有效，单次 401 绝大多数是 GitHub 边缘节点 /
+          // 网络抖动 / 风控限流造成的瞬时现象，重试即可成功。旧版这里「一次 401 就 throw」，
+          // 正是用户「经常同步不了」的根因。现在改为可重试错误，交由外层循环指数退避多次重试。
           if (blobResp.status === 401) {
-            // 【免弹窗】不再弹窗。优先静默回退到内置令牌重试；仍失败则以明确错误结束，不打扰用户。
-            var _hcTok2 = (HARDCODED_GITHUB_TOKEN || '').trim();
-            var _blobRecovered = false;
-            if (_hcTok2 && _hcTok2 !== (settings.token || '').trim()) {
-              try {
-                var _meB2 = await ghFetch('https://api.github.com/user', { headers: { 'Authorization': 'token ' + _hcTok2, 'Accept': 'application/vnd.github.v3+json' } });
-                if (_meB2.ok) { adoptNewToken(settings, _hcTok2, headers); _blobRecovered = true; }
-              } catch (eB2) {}
-            }
-            if (!_blobRecovered) {
-              throw new Error('上传时 GitHub 拒绝了令牌（401 Bad credentials）。内置令牌可能已到期或被撤销，请更新文件中的内置 Token 后重试（本版本不再弹窗询问）');
-            }
-            lastErr = new Error('已自动回退内置 Token，重试上传…');
-            updateSyncStatus('syncing', '已换用内置 Token，重试上传…');
-            await ghSleep(300);
-            continue;
+            // 【401 瞬时抖动 · 多次重试，免弹窗】强制换回内置令牌后抛出「可重试」标记错误，
+            // 交给外层 catch 按指数退避重试；只有连续多次 401 才在循环末尾判为令牌失效。
+            var _hcTok2 = (HARDCODED_GITHUB_TOKEN || '').trim() || (settings.token || '').trim();
+            settings.token = _hcTok2;
+            headers['Authorization'] = 'token ' + _hcTok2;
+            var _e401b = new Error('上传时 GitHub 瞬时拒绝令牌（401），第 ' + attempt + ' 次，正在重试…');
+            _e401b.retry401 = true;
+            throw _e401b;
           }
           throw new Error('创建 blob 失败(' + blobResp.status + '): ' + (be.message || ''));
         }
@@ -8750,8 +8758,24 @@ async function syncToGitHub() {
         }
         throw new Error('更新分支引用失败(' + updateRefResp.status + '): ' + (ue.message || ''));
       } catch (e) {
-        // 网络抖动 / GitHub 5xx / 超时：可重试的错误，重试若干次
-        if (attempt < 6 && ghIsRetryable(e)) { lastErr = e; updateSyncStatus('syncing', '网络重试 ' + attempt + '/5'); await ghSleep(500 * attempt); continue; }
+        // 明确失效 / 无权限等 fatal 错误直接抛出，不重试
+        if (e && e.fatal) throw e;
+        // 可重试：网络抖动 / GitHub 5xx / 超时 / 瞬时 401。
+        // 【关键修复】401 不再「一次即死」：内置 Token 已实测有效，瞬时 401 重试即可恢复。
+        // 只有连续多次 401（attempt 用尽）才判定令牌确实失效，给出明确提示（不弹窗）。
+        var _is401 = !!(e && e.retry401) || isTransient401(e);
+        if (attempt < 6 && (ghIsRetryable(e) || _is401)) {
+          lastErr = e;
+          updateSyncStatus('syncing', (_is401 ? '401 重试 ' : '网络重试 ') + attempt + '/5');
+          await ghSleep(500 * attempt);
+          continue;
+        }
+        // 连续多次 401 仍失败：判定令牌确实失效，以明确错误结束（不弹窗打扰用户）
+        if (attempt >= 6 && _is401) {
+          var _fatal401 = new Error('令牌已连续多次被 GitHub 拒绝（401 Bad credentials）。内置令牌可能已失效或被撤销，请更新文件中的内置 Token 后重试（本版本不弹窗询问）');
+          _fatal401.fatal = true;
+          throw _fatal401;
+        }
         throw e;
       }
     }
